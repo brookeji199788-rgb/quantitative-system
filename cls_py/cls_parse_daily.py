@@ -18,6 +18,7 @@ CODE_PAT        = re.compile(r'^\d{6}$')
 ATTR_PAT        = re.compile(r'^归因[：:](.*)$')
 HEADER_KW       = {'板数', '涨跌幅', '股票名称', '涨停时间', '上涨逻辑', '名称', '市场焦点股'}
 SKIP_KW         = {'财联社大涨股解读', '今日涨停分析图', '土频道', '股市频道', '股市频造'}
+TAIL_SECTION_KW = {'其他'}
 # OCR 有时先读到概念词再读到股票名，导致 name/logic 互换的检测模式
 _CONCEPT_SIGNAL = re.compile(r'[+＋A-Za-z]')   # 含+或英文 → 大概率是概念词而非股票名
 _PURE_CN_NAME   = re.compile(r'^[一-鿿]{2,6}$') # 纯汉字2-6字 → 股票名特征
@@ -135,6 +136,16 @@ def _parse_stock_entries(stock_lines: list[str]) -> list[dict]:
             cur.setdefault('logic', line)
     return stocks
 
+
+def _is_tail_section_start(lines: list[str], idx: int) -> bool:
+    """Detect tail sections without attribution, e.g. 其他, so they do not merge into the previous sector."""
+    line = lines[idx].strip()
+    if line not in TAIL_SECTION_KW:
+        return False
+    lookahead = {x.strip() for x in lines[idx + 1: idx + 6]}
+    return '股票名称' in lookahead and '板数' in lookahead
+
+
 def parse_limit_up_sectors(lines: list[str]) -> list[dict]:
     # 找到所有"归因："的位置，取其前一行作为板块名
     attr_indices = [i for i, l in enumerate(lines) if ATTR_PAT.match(l)]
@@ -151,6 +162,10 @@ def parse_limit_up_sectors(lines: list[str]) -> list[dict]:
 
         # 归因文本：从归因行到下一板块归因行或末尾
         next_attr = attr_indices[j + 1] if j + 1 < len(attr_indices) else len(lines)
+        for stop_i in range(attr_i + 1, next_attr):
+            if _is_tail_section_start(lines, stop_i):
+                next_attr = stop_i
+                break
         block = lines[attr_i:next_attr]
 
         attr_parts = []

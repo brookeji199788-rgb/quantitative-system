@@ -3,35 +3,52 @@
 用法: python update_cls_data.py
 
 流程:
-  1. 读取本地 JSON 或查询 Supabase，确定"最新已有日期"
+  1. 读取本地 JSON，确定"最新已有日期"
   2. 爬取财联社 API，筛选出更新的文章
   3. OCR 解析图片 → 结构化数据
   4. 修正 name/logic 字段错位（优先 mootdx 代码反查）
   5. 追加到 data/cls_review_daily.json（按日期去重，保持升序）
-  6. 推送新记录到 Supabase
-  7. git commit + push（触发 GitHub Actions 备份同步）
 """
 
 import json
-import os
 import re
-import subprocess
 import sys
 import time
 import io
 from datetime import datetime
 from pathlib import Path
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 
-# 读取同目录下的 .env 文件（比 bat 里 set 更可靠）
-_env_file = Path(__file__).parent / '.env'
-if _env_file.exists():
-    for _line in _env_file.read_text(encoding='utf-8').splitlines():
-        _line = _line.strip()
-        if _line and not _line.startswith('#') and '=' in _line:
-            _k, _, _v = _line.partition('=')
-            os.environ.setdefault(_k.strip(), _v.strip())
+class _Tee(io.TextIOBase):
+    """同时写入 stdout 和日志文件"""
+    def __init__(self, stream, log_path):
+        self._stream = stream
+        self._log = open(log_path, 'w', encoding='utf-8', buffering=1)
+
+    def write(self, s):
+        self._stream.write(s)
+        self._log.write(s)
+        return len(s)
+
+    def flush(self):
+        self._stream.flush()
+        if not self._log.closed:
+            self._log.flush()
+
+    def close(self):
+        if not self._log.closed:
+            self._log.flush()
+            self._log.close()
+        super().close()
+
+
+_log_dir = Path(__file__).parent / 'logs'
+_log_dir.mkdir(exist_ok=True)
+_log_file = _log_dir / f"update_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+import atexit
+_raw_stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+sys.stdout = _Tee(_raw_stdout, _log_file)
+atexit.register(lambda: sys.stdout.close())
 
 # ── 路径 / 配置 ───────────────────────────────────────────────
 ROOT      = Path(__file__).parent
@@ -262,38 +279,6 @@ def append_to_local(new_reviews: list[dict]) -> list[dict]:
     return added
 
 
-# ── 6. 推送到 Supabase ────────────────────────────────────────
-def push_to_supabase(reviews: list[dict]):
-    """推送新日报到 Supabase（复用 sync_to_supabase 的 sync_review 逻辑）"""
-    url = os.environ.get('SUPABASE_URL')
-    key = os.environ.get('SUPABASE_KEY')
-    if not url or not key:
-        print("[Supabase] 未设置环境变量，跳过推送")
-        return
-
-    sys.path.insert(0, str(ROOT))
-    import sync_to_supabase as sync_mod
-    for review in reviews:
-        try:
-            sync_mod.sync_review(review)
-        except Exception as e:
-            print(f"  [ERROR] {review['publish_time_str'][:10]} 推送失败: {e}")
-
-
-# ── 7. Git commit + push ──────────────────────────────────────
-def git_push(added: list[dict]):
-    """commit 新增数据并 push（触发 GitHub Actions 备份同步）"""
-    dates = [r['publish_time_str'][:10] for r in added]
-    msg = f"data: 新增财联社复盘 {', '.join(dates)}"
-    try:
-        subprocess.run(['git', 'add', str(DATA_FILE)], check=True, cwd=ROOT)
-        subprocess.run(['git', 'commit', '-m', msg], check=True, cwd=ROOT)
-        subprocess.run(['git', 'push'], check=True, cwd=ROOT)
-        print(f"[Git] 已推送: {msg}")
-    except subprocess.CalledProcessError as e:
-        print(f"[Git] 推送失败（可忽略，数据已本地保存）: {e}")
-
-
 # ── 主流程 ────────────────────────────────────────────────────
 def main():
     print("=" * 50)
@@ -308,7 +293,8 @@ def main():
     # 2. 爬取新文章
     raw_articles = fetch_new_articles(since_date=since)
     if not raw_articles:
-        print("\n没有新文章，退出。")
+        print("\n没有新文章。")
+        print("退出。")
         return
 
     # 3. 解析
@@ -332,14 +318,6 @@ def main():
     added = append_to_local(new_reviews)
     if not added:
         return
-
-    # 5. 推送 Supabase
-    print("\n[Supabase] 推送新数据...")
-    push_to_supabase(added)
-
-    # 6. Git
-    print("\n[Git] 提交并推送...")
-    git_push(added)
 
     print("\n✓ 更新完成！")
     for r in added:
